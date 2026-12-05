@@ -24,3 +24,6 @@ __pycache__/
 *.sqlite3-*
 *.db
 *.db-*
+
+# 手工裁剪的历史日志（*.log 匹配不到这种后缀）
+*.log.until-*

@@ -202,9 +202,9 @@ def release_label(release_date, kind, day):
 
 
 # ---------------- 通知渠道 ----------------
-def _post_one_hook(url, text):
-    payload = json.dumps({"msg_type": "text", "content": {"text": text}}).encode()
-    req = urllib.request.Request(url, data=payload,
+def _post_one_hook(url, text, card=None):
+    body = card or {"msg_type": "text", "content": {"text": text}}
+    req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode(),
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=15) as r:
         resp = json.loads(r.read().decode("utf-8", "replace"))
@@ -222,10 +222,10 @@ def dingtalk_signed_url(timestamp=None):
     return DINGTALK_WEBHOOK + "&" + query
 
 
-def post_dingtalk(text):
-    payload = json.dumps({"msgtype": "text", "text": {"content": text},
-                          "at": {"isAtAll": False}}, ensure_ascii=False).encode()
-    req = urllib.request.Request(dingtalk_signed_url(), data=payload,
+def post_dingtalk(text, card=None):
+    body = card or {"msgtype": "text", "text": {"content": text}, "at": {"isAtAll": False}}
+    req = urllib.request.Request(dingtalk_signed_url(),
+                                 data=json.dumps(body, ensure_ascii=False).encode(),
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=15) as r:
         resp = json.loads(r.read().decode())
@@ -233,7 +233,8 @@ def post_dingtalk(text):
         raise RuntimeError(f"钉钉返回错误码 {resp.get('errcode')}")
 
 
-def format_hit(name, fresh, detected_at, release_date=None, kind=None, first=False):
+def build_hit(name, fresh, detected_at, release_date=None, kind=None, first=False):
+    """渠道中立的通知内容：纯文本和两种卡片都由它渲染，排版差异不影响判定逻辑。"""
     found = datetime.fromisoformat(detected_at).astimezone(BJ)
     days = sorted(fresh)
     labels = {release_label(release_date, kind, day) for day in days}
@@ -250,24 +251,84 @@ def format_hit(name, fresh, detected_at, release_date=None, kind=None, first=Fal
         title = "🆕 首次监测到影片"
     else:
         title = "🎬 新增放票"
-    parts = [f"{title}｜《{name}》IMAX 厅", f"影院：{CINEMA_NAME}"]
-    if first:
-        parts.append("本监控首次发现该影片的 IMAX 排片（不代表影片首次上映）")
-    if release_date:
-        parts.append(f"{'重映' if kind == 'rerelease' else '上映'}日期：{release_date}"
-                     + (f"｜{label_now}" if label_now else ""))
-    else:
-        parts.append("上映日期暂未查到")
     weekdays = "一二三四五六日"
+    rows = []
     for day in days:
         date = datetime.strptime(day, "%Y-%m-%d")
-        times = "、".join(sh["tm"] for sh in sorted(fresh[day], key=lambda sh: sh["tm"]))
-        flag = release_label(release_date, kind, day) if release_date else ""
-        parts.append(f"{date.month} 月 {date.day} 日（周{weekdays[date.weekday()]}）"
-                     f"{'【' + flag + '】' if flag else ''}｜新增 {len(fresh[day])} 场：{times}")
-    parts.extend([f"发现时间（北京时间）：{found.month} 月 {found.day} 日 {found:%H:%M}",
-                  f"🎟 前往影院购票：{CINEMA_URL}"])
+        rows.append({"date": f"{date.month} 月 {date.day} 日（周{weekdays[date.weekday()]}）",
+                     "flag": release_label(release_date, kind, day) if release_date else "",
+                     "count": len(fresh[day]),
+                     "times": "、".join(sh["tm"] for sh in sorted(fresh[day], key=lambda sh: sh["tm"]))})
+    return {"title": title, "movie": name, "cinema": CINEMA_NAME, "first": bool(first),
+            "release": (f"{'重映' if kind == 'rerelease' else '上映'}日期：{release_date}"
+                        + (f"｜{label_now}" if label_now else "")) if release_date
+                       else "上映日期暂未查到",
+            "days": rows,
+            "found": f"{found.month} 月 {found.day} 日 {found:%H:%M}",
+            "url": CINEMA_URL}
+
+
+def _day_line(row):
+    return (f"{row['date']}{'【' + row['flag'] + '】' if row['flag'] else ''}"
+            f"｜新增 {row['count']} 场：{row['times']}")
+
+
+def render_text(hit):
+    """纯文本版，保持卡片化之前的措辞，用于入库留痕和不支持卡片时回退。"""
+    parts = [f"{hit['title']}｜《{hit['movie']}》IMAX 厅", f"影院：{hit['cinema']}"]
+    if hit["first"]:
+        parts.append("本监控首次发现该影片的 IMAX 排片（不代表影片首次上映）")
+    parts.append(hit["release"])
+    parts.extend(_day_line(row) for row in hit["days"])
+    parts.extend([f"发现时间（北京时间）：{hit['found']}",
+                  f"🎟 前往影院购票：{hit['url']}"])
     return "\n\n".join(parts)
+
+
+def format_hit(*args, **kwargs):
+    return render_text(build_hit(*args, **kwargs))
+
+
+# 标题首字符决定卡片主色，越紧急越扎眼。
+_HEADER_COLORS = {"🚨": "red", "🌟": "orange", "🆕": "blue", "🎞": "purple", "🎬": "grey"}
+_BUTTON = "🎟 前往影院购票"
+
+
+def render_feishu_card(hit):
+    body = [f"**《{hit['movie']}》**｜IMAX 厅", f"影院：{hit['cinema']}", hit["release"]]
+    if hit["first"]:
+        body.append("本监控首次发现该影片的 IMAX 排片（不代表影片首次上映）")
+    shows = [f"**{row['date']}**{'【' + row['flag'] + '】' if row['flag'] else ''}\n"
+             f"新增 {row['count']} 场：{row['times']}" for row in hit["days"]]
+    return {"msg_type": "interactive", "card": {
+        "config": {"wide_screen_mode": True},
+        "header": {"template": _HEADER_COLORS.get(hit["title"][0], "blue"),
+                   "title": {"tag": "plain_text", "content": hit["title"]}},
+        "elements": [
+            {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(body)}},
+            {"tag": "hr"},
+            {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(shows)}},
+            {"tag": "note", "elements": [
+                {"tag": "plain_text", "content": f"发现时间（北京时间）：{hit['found']}"}]},
+            {"tag": "action", "actions": [
+                {"tag": "button", "type": "primary", "url": hit["url"],
+                 "text": {"tag": "plain_text", "content": _BUTTON}}]},
+        ]}}
+
+
+def render_dingtalk_card(hit):
+    """钉钉 markdown 只认子集：没有表格，单换行不断行，所以段落一律用空行分隔。"""
+    lines = [f"#### {hit['title']}", f"**《{hit['movie']}》**｜IMAX 厅",
+             f"影院：{hit['cinema']}", hit["release"]]
+    if hit["first"]:
+        lines.append("本监控首次发现该影片的 IMAX 排片（不代表影片首次上映）")
+    lines.extend(f"**{row['date']}**{'【' + row['flag'] + '】' if row['flag'] else ''}"
+                 f"｜新增 {row['count']} 场：{row['times']}" for row in hit["days"])
+    lines.append(f"> 发现时间（北京时间）：{hit['found']}")
+    return {"msgtype": "actionCard", "actionCard": {
+        "title": f"{hit['title']}｜《{hit['movie']}》IMAX 厅",   # 会话列表里的摘要
+        "text": "\n\n".join(lines),
+        "singleTitle": _BUTTON, "singleURL": hit["url"]}}
 
 
 def scope():
@@ -324,10 +385,13 @@ def process_snapshot(data, db):
                 grouped = {}
                 for sh in fresh[start:start + 10]:
                     grouped.setdefault(sh['day'], []).append(sh)
-                text = format_hit(movie['name'], grouped, stamp, row['release_date'], row['release_kind'], first)
+                hit = build_hit(movie['name'], grouped, stamp,
+                                row['release_date'], row['release_kind'], first)
+                text, payload = render_text(hit), json.dumps(hit, ensure_ascii=False)
                 for channel in CHANNELS:
-                    db.execute('INSERT INTO outbox(scope,movie_id,detected_at,text,channel) VALUES(?,?,?,?,?)',
-                               (scope(), mid, stamp, text, channel))
+                    db.execute('INSERT INTO outbox(scope,movie_id,detected_at,text,channel,payload)'
+                               ' VALUES(?,?,?,?,?,?)',
+                               (scope(), mid, stamp, text, channel, payload))
             if fresh:
                 log(f"发现《{movie['name']}》新增 {len(fresh)} 场，已存入通知队列")
         db.execute('INSERT OR IGNORE INTO meta VALUES(?,?)', (marker, stamp))
@@ -343,11 +407,13 @@ def flush_outbox(db):
             continue
         with db:
             db.execute('UPDATE outbox SET attempts=attempts+1 WHERE id=?', (row['id'],))
+        hit = json.loads(row['payload']) if row['payload'] else None
         try:
             if row['channel'] == 'feishu':
-                _post_one_hook(FEISHU_WEBHOOK, row['text'])
+                _post_one_hook(FEISHU_WEBHOOK, row['text'],
+                               render_feishu_card(hit) if hit else None)
             else:
-                post_dingtalk(row['text'])
+                post_dingtalk(row['text'], render_dingtalk_card(hit) if hit else None)
         except Exception as exc:
             errors.append(row['channel'])
             log(f"{row['channel']} 放票通知失败：{type(exc).__name__}，保留队列待重试")

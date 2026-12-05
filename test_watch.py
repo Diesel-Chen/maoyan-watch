@@ -177,6 +177,47 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual((date, kind), ('2026-09-25', 'rerelease'))
         self.assertIsNone(watch.parse_release({'rt': '2099-01-01', 'pubDesc': '2099-01-01美国上映'})[0])
 
+    def test_cards_render_from_one_payload_for_both_channels(self):
+        self.process(movie())
+        self.process(movie(days=('2099-01-03',), times=('10:10', '19:45')))
+        rows = self.db.execute('SELECT channel,payload FROM outbox ORDER BY id').fetchall()
+        self.assertEqual({r['channel'] for r in rows}, {'feishu', 'dingtalk'})
+        self.assertEqual(len({r['payload'] for r in rows}), 1)   # 同一份内容渲染两种卡片
+
+        hit = json.loads(rows[0]['payload'])
+        feishu = watch.render_feishu_card(hit)
+        self.assertEqual(feishu['msg_type'], 'interactive')
+        buttons = [a for e in feishu['card']['elements'] if e['tag'] == 'action'
+                   for a in e['actions']]
+        self.assertEqual([b['url'] for b in buttons], [watch.CINEMA_URL])
+        self.assertIn(feishu['card']['header']['template'], ('red', 'orange', 'blue', 'purple', 'grey'))
+
+        ding = watch.render_dingtalk_card(hit)
+        self.assertEqual(ding['msgtype'], 'actionCard')
+        self.assertEqual(ding['actionCard']['singleURL'], watch.CINEMA_URL)
+        self.assertNotIn('https://', ding['actionCard']['text'])   # 链接只在按钮上
+        self.assertIn('新增 2 场：10:10、19:45', ding['actionCard']['text'])
+
+    def test_senders_use_card_when_given_and_text_otherwise(self):
+        self.process(movie())
+        self.process(movie('2'))
+        self.assertEqual(self.post.call_args.args[0], watch.FEISHU_WEBHOOK)
+        self.assertEqual(self.post.call_args.args[1], watch.format_hit(
+            '测试电影', {'2099-01-02': [{'tm': '19:40'}]},
+            self.db.execute('SELECT detected_at FROM outbox ORDER BY id DESC LIMIT 1').fetchone()[0],
+            None, None, True))
+        self.assertEqual(self.post.call_args.args[2]['msg_type'], 'interactive')
+        self.assertEqual(self.ding.call_args.args[1]['msgtype'], 'actionCard')
+
+    def test_legacy_outbox_row_without_payload_falls_back_to_text(self):
+        self.db.execute("INSERT INTO outbox(scope,movie_id,detected_at,text,channel)"
+                        " VALUES(?,?,?,?,?)", (watch.scope(), '9', '2099-01-01T00:00:00+08:00',
+                                               '旧版纯文本', 'dingtalk'))
+        self.db.commit()
+        watch.flush_outbox(self.db)
+        self.assertEqual(self.ding.call_args.args[0], '旧版纯文本')
+        self.assertIsNone(self.ding.call_args.args[1])
+
     def test_dingtalk_signature_and_payload(self):
         import base64, hashlib, hmac
         from urllib.parse import parse_qs, urlsplit
@@ -190,6 +231,18 @@ class MonitorTests(unittest.TestCase):
         expected = base64.b64encode(hmac.new(b'test-secret', b'1700000000000\ntest-secret', hashlib.sha256).digest()).decode()
         self.assertEqual(query['sign'], [expected])
         self.assertEqual(json.loads(req.data)['text']['content'], '测试')
+
+    def test_dingtalk_card_payload_is_signed_the_same_way(self):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"errcode":0}'
+        card = {'msgtype': 'actionCard', 'actionCard': {'title': 't', 'text': 'x',
+                                                        'singleTitle': 'go', 'singleURL': 'https://e.invalid'}}
+        with patch.object(watch.time, 'time', return_value=1700000000), \
+             patch.object(watch.urllib.request, 'urlopen', return_value=response) as send:
+            _REAL_POST_DINGTALK('被忽略的文本', card)
+        req = send.call_args.args[0]
+        self.assertIn('sign=', req.full_url)
+        self.assertEqual(json.loads(req.data), card)
 
 
 if __name__ == '__main__':
