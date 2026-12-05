@@ -27,3 +27,12 @@ __pycache__/
 
 # 手工裁剪的历史日志（*.log 匹配不到这种后缀）
 *.log.until-*
+
+# 容器编排的真实配置
+.env
+
+# 旧单脚本版遗留的本地数据（代码已在 git 历史里）
+continuous_state.json
+state.json
+.pytest_cache/
+watch.lock

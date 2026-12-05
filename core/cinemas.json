@@ -1,0 +1,41 @@
+{
+  "comment": "影院清单。cinemaId 与科技馆影厅 id 都是公开信息，可入库。priority 0 最高，吃最多请求预算。",
+  "cinemas": [
+    {
+      "provider": "maoyan",
+      "id": "37534",
+      "name": "MOViE MOViE 影城（前滩太古里店）",
+      "hall_filter": "IMAX",
+      "priority": 0,
+      "enabled": true,
+      "url": "https://www.maoyan.com/cinema/37534?poi=1153113439"
+    },
+    {
+      "provider": "maoyan",
+      "id": "42020",
+      "name": "正大乐影城（上海正大广场IMAX店）",
+      "hall_filter": "IMAX",
+      "priority": 1,
+      "enabled": true,
+      "url": "https://www.maoyan.com/cinema/42020"
+    },
+    {
+      "provider": "maoyan",
+      "id": "25428",
+      "name": "寰映影城（大融城激光IMAX店）",
+      "hall_filter": "IMAX",
+      "priority": 1,
+      "enabled": true,
+      "url": "https://www.maoyan.com/cinema/25428"
+    },
+    {
+      "provider": "sstm",
+      "id": "8",
+      "name": "上海科技馆 巨幕影院",
+      "hall_filter": "",
+      "priority": 2,
+      "enabled": true,
+      "url": "https://www.sstm.org.cn/visit/scienceCinema"
+    }
+  ]
+}

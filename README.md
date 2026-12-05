@@ -1,75 +1,146 @@
 # maoyan-watch
 
-猫眼影院新增排片监控。监控指定影院所有在 IMAX 厅放映的电影及其未来日期，发现新日期或加场后，通过飞书、钉钉自定义机器人发送合并通知。不执行选座、下单或支付。
+上海重点 IMAX 影院的排片监控。发现新增场次或片单变化后推送飞书 / 钉钉卡片，
+并提供一个带登录的 Web 看板查询全部历史记录。不执行选座、下单或支付。
 
-## 环境
+> 本仓库**公开**。真实域名、对外端口、内网地址、密钥一律不入库 ——
+> 配置只进 gitignore 的 `.env`，仓库里只有 `.env.example` 和 `__占位符__` 模板。
 
-Python 3.9+，macOS 或 Linux（使用 `fcntl` 文件锁），仅依赖 Python 标准库。Linux 系统需安装时区数据库。
+## 监控目标
 
-## 配置和运行
+| 数据源 | 目标 | 监控语义 |
+|---|---|---|
+| 猫眼 | MOViE MOViE 前滩太古里（`37534`） | 新增场次 |
+| 猫眼 | 正大乐影城 正大广场IMAX店（`42020`） | 新增场次 |
+| 猫眼 | 寰映影城 大融城激光IMAX店（`25428`） | 新增场次 |
+| 上海科技馆 | 巨幕影院（`8`） | **片单变更**（接口无场次、无余票） |
 
-```sh
-cp config.example.json config.local.json
-chmod 600 config.local.json
+影院清单在 `core/cinemas.json`，`CINEMAS_FILE` 可覆盖。
+每个目标的由来、接口细节与能力边界见 [`docs/targets.md`](docs/targets.md)。
+
+## 架构
+
+```
+                    ┌──────────────── docker compose ────────────────┐
+  浏览器 ──▶ web    │  web (nginx)   api (FastAPI)   collector        │
+             :80 ───┼─▶ /api 反代 ──▶   :8000    ┌──▶ 猫眼 / 科技馆     │
+                    │                     │      │                    │
+                    │                  postgres ◀┘                    │
+                    └────────────────────────────────────────────────┘
 ```
 
-编辑 `config.local.json`：飞书填写 `FEISHU_WEBHOOK`；钉钉填写 `DINGTALK_WEBHOOK` 和 `DINGTALK_SECRET`（SEC 开头的加签密钥）。至少配置一个渠道。也支持同名环境变量，环境变量优先。
+| 服务 | 职责 |
+|---|---|
+| `collector` | 常驻采集。令牌桶限流 + 优先级错峰调度，落库去重，入通知队列并投递 |
+| `api` | 只读 HTTP 接口 + 认证。写入全部归 collector |
+| `web` | React 单页 + nginx，静态托管并反代 `/api` |
+| `postgres` | 历史、片单、通知队列、用户与审计 |
 
-真实配置仅留在本机，已被 `.gitignore` 排除。不要将机器人 URL、访问令牌或加签密钥填入源码、示例文件、Issue 或日志截图。
+### 分层
 
-在 `watch.py` 顶部调整 `CINEMA_ID`、`CINEMA_URL`、`CINEMA_NAME`、`WANT_HALL`。默认监控前滩 MOViE MOViE 的所有 IMAX 厅电影，包括在 IMAX 厅放映的普通 2D 电影；不再限定片名。
+- `core/` —— 渠道中立的领域逻辑：配置、两个 provider、渲染、通知、Postgres 访问、请求预算
+- `collector/` —— 采集编排与主循环
+- `api/` —— FastAPI 应用、认证、管理 CLI
+- `web/` —— React + Vite + TypeScript
 
-```sh
-python3 watch.py
-```
+### 请求预算（为什么必须有）
 
-后台运行：
+猫眼接口按影院查，一次只能一个影院，所以请求量随影院数线性上涨 ——
+单影院 20s 轮询是 180 次/小时，三家同频就是 540 次/小时。触发风控是**整个 IP 被封、
+所有影院一起瞎**。因此设了两道闸：
 
-```sh
-nohup python3 -u watch.py >>runner.log 2>&1 &
-echo $! > watch.pid
-```
+1. **令牌桶**：全局 QPS 上限（`GLOBAL_MAX_RPS`），所有影院共享
+2. **优先级倍率**：P0 按档位原速，P1 放慢 4 倍，P2 放慢 90 倍
 
-停止本次后台进程：
+叠加原有的分时档位（冲刺 20s / 常规 60s / 夜间 25min / 风控降级 90s）和随机抖动。
+触发风控立即全局熔断降级 30 分钟。
 
-```sh
-kill -INT "$(cat watch.pid)"
-```
+### 去重与基线
 
-## 监控行为
+`shows` 的主键即去重依据，配合 `INSERT ... ON CONFLICT DO NOTHING` 的 `rowcount`
+判断「是否新增」。影片用猫眼 movie id 而非片名做键。首轮抓取只建基线不发历史通知，
+每个 provider / 影院各自独立。
 
-- 第一次成功抓取为全部 IMAX 影片建立已有排片基线，不发送历史通知；之后持续检测新增影片、新日期及加场。升级时同样不补发当前已有排片。
-- 按影院、影片 ID、日期、时间、影厅和版本去重，同名影片不会相互覆盖。
-- SQLite 在事务中记录新增场次和通知队列，每个渠道分别确认送达。失败通知在后续成功抓取周期重试，即使场次已从接口消失也保留原通知；已成功渠道不重复发送。
-- 同一影片同批新增场次合并，最多每 10 场一条；不同影片分别通知，各日期汇总时间，底部只留一个影院购票入口。
-- 消息以卡片发送：飞书用 `interactive` 卡片（标题栏按紧急度着色），钉钉用 `actionCard`（markdown 正文 + 购票按钮）。两者由同一份结构化内容渲染，入库仍保留纯文本，老的待发队列和不支持卡片的情况自动回退纯文本。
-- 只发送放票消息。启动、心跳和异常不发群消息；异常及运行情况写入本地日志。
-- 所有时段按北京时间：冲刺 20±5 秒、常规 60±20 秒、夜间 25±5 分钟；具体窗口见源码。
-- 检测到风控时退避降级；发现时间是轮询首次观察时间，不代表影院精确发布时间。
-- `monitor.sqlite3` 保存影片、上映信息、首次发现时间、历史场次及每个渠道的通知队列，请保留。第一次启动会幂等导入旧 `continuous_state.json` 历史，保留原文件且不重发旧通知。
-- 数据库按影院/影厅隔离基线；新增渠道不会自动补发已经生成的旧通知。
-- 请求已被服务端接收但响应丢失、或成功发送后写盘失败时，重试仍可能重复送达，不能保证严格恰好一次。
-- 单进程文件锁防止同目录重复启动；机器休眠、断网或关闭后无法持续监控。
-
-影院接口属于外部依赖，可能变化。请合理调整轮询频率并遵守平台使用规则。
-
-## 测试
+## 快速开始
 
 ```sh
-python3 -m unittest -v test_watch
+cp .env.example .env         # 填写密钥与 webhook
+docker compose up -d
+
+# 冷启动：注册需要邀请码，签发邀请码又要先登录，所以第一个用户用 CLI 建
+docker compose exec api python -m api.cli adduser you@example.com 你的昵称
+docker compose exec api python -m api.cli invite --note "给同事"
 ```
 
-测试使用模拟数据和通知接口，不会向机器人发送消息。真实配置、排片状态、日志及旧备份不进入版本库。
+Web 默认只绑回环 `127.0.0.1:${WEB_PORT}`，公网由前置反代接管，
+示例见 [`deploy/Caddyfile.example`](deploy/Caddyfile.example)。
 
-## 新片和首映标记
+### 管理命令
 
-影院排片接口没有完整上映日期，因此对有 IMAX 排片的影片查询猫眼影片详情，结果每部缓存 24 小时，失败也缓存以避免反复请求。优先使用详情中明确的中国大陆上映/重映日期；缺失时仅在没有地区说明的情况下采用 `rt`，来源保存在数据库中。无法确认时标记日期未知，不能将首次监测日期当成正式上映日期。
+```sh
+docker compose exec api python -m api.cli invite [--note 备注] [--days 14]
+docker compose exec api python -m api.cli adduser <邮箱> <昵称>
+docker compose exec api python -m api.cli passwd <邮箱>
+docker compose exec api python -m api.cli users
+```
 
-- 消息开头区分：新片首映放票、新片预售放票、新片首周放票、重映关注、首次监测到影片、普通新增放票。
-- 正式上映前 7 天到前 1 天标记“上映前 N 天”；当天标记“首映日”；当天到第 7 天属于上映首周。
-- 消息同时根据发现当天标记上映进度、根据每个观影日期标记首映场/首周场，提前一周发现首映排片也能识别。
-- 重映使用单独标记，避免将老电影误报为新片。影片详情的上映日期仍可能被平台调整，标记不代表影院官方首映活动。
-- 仅有新增场次才通知；进入上映前一周或首映日不会额外定时提醒，保持无心跳、无状态群消息。
-- 升级前未监测的影片不能还原之前一周的首次放票时间；升级后会持续积累本地历史。
+## 认证
 
-数据库表：`movies`（影片和上映来源）、`shows`（历史场次）、`outbox`（消息文本、卡片结构与送达时间）、`meta`（迁移和基线状态）。数据库、WAL/SHM 附属文件和真实配置均不提交到 Git。
+只做身份认证，**不做 RBAC** —— 所有登录用户看到的内容相同，也都能签发邀请码。
+这是明确取舍，不是遗漏。
+
+- 口令 argon2 哈希，至少 10 位且覆盖小写/大写/数字/符号中的三类
+- 会话用 JWT 存 httpOnly cookie
+- 注册需邀请码（`INVITE_REQUIRED=false` 可关闭）
+- 登录失败按 **IP 与邮箱两个维度分别计数**，任一超限即锁定
+- 登录不区分「邮箱不存在」与「密码错误」，避免账号枚举
+
+### `TRUSTED_PROXY_HOPS` 必须配对
+
+登录限流要按**真实客户端 IP** 计数。请求经过反代和容器网络后，
+服务直接看到的对端是网关地址 —— 按它计数会让所有人共用一个 IP，
+**一人触发封禁则全员连坐**。
+
+`TRUSTED_PROXY_HOPS` = 我们自己这侧追加到 `X-Forwarded-For` 的条目数：
+
+| 值 | 适用 |
+|---|---|
+| `0` | 不信任 XFF，直接用 TCP 对端地址（api 直接暴露时） |
+| `1` | 前置反代写入真实客户端 IP + web 容器 nginx 追加一跳（**本项目默认**） |
+
+前置反代必须显式写入真实客户端 IP（Caddy 用 `header_up X-Forwarded-For {remote_host}`）。
+
+## 通知
+
+飞书发 `interactive` 卡片（标题栏按紧急度着色），钉钉发 `actionCard`
+（markdown 正文 + 购票按钮）。两者由同一份结构化内容渲染，
+`outbox` 同时存纯文本与结构化 payload，无 payload 的旧行自动回退纯文本。
+
+每个渠道一行、分别确认送达；失败只影响那一条，下个周期重试，已成功的不重发。
+同一影片同批新增场次合并，最多每 10 场一条。
+
+只发放票与片单变更消息。启动、心跳、异常都不进群，只写日志与 `fetch_log` 表。
+
+## 开发
+
+```sh
+uv venv --python 3.12 .venv
+uv pip install -r requirements-dev.txt --python .venv/bin/python
+
+# 起测试库（把 postgres / api 暴露到回环）
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres
+
+DATABASE_URL=postgresql://maoyan:<密码>@127.0.0.1:5434/maoyan \
+  .venv/bin/python -m pytest tests/ -q
+```
+
+集成测试需要 `DATABASE_URL`，没有就自动跳过。前端：`cd web && npm install && npm run dev`。
+
+## 数据库
+
+`cinemas` / `movies` / `shows`（历史场次）/ `catalog_items`（科技馆片单，独立语义）/
+`outbox`（通知文本、卡片结构与送达时间）/ `fetch_log`（采集留痕）/ `meta`（基线标记）/
+`users` / `invites` / `login_attempts`。
+
+建表脚本 `migrations/001_init.sql` 由 Postgres 容器在**数据目录为空时**自动执行，
+已有库不会被重复初始化。

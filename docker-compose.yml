@@ -1,0 +1,68 @@
+name: maoyan-watch
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-maoyan}
+      POSTGRES_USER: ${POSTGRES_USER:-maoyan}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 必须在 .env 里设置}
+      TZ: Asia/Shanghai
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # 只在数据目录为空时执行，已有库不会被重复初始化
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-maoyan} -d ${POSTGRES_DB:-maoyan}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-maoyan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-maoyan}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET 必须在 .env 里设置}
+      SESSION_DAYS: ${SESSION_DAYS:-14}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      INVITE_REQUIRED: ${INVITE_REQUIRED:-true}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
+      TZ: Asia/Shanghai
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  collector:
+    build:
+      context: .
+      dockerfile: collector/Dockerfile
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-maoyan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-maoyan}
+      FEISHU_WEBHOOK: ${FEISHU_WEBHOOK:-}
+      DINGTALK_WEBHOOK: ${DINGTALK_WEBHOOK:-}
+      DINGTALK_SECRET: ${DINGTALK_SECRET:-}
+      GLOBAL_MAX_RPS: ${GLOBAL_MAX_RPS:-0.35}
+      GLOBAL_BURST: ${GLOBAL_BURST:-3}
+      TZ: Asia/Shanghai
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    ports:
+      # 只绑回环，公网由前置反代接管
+      - "127.0.0.1:${WEB_PORT:-5174}:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  pgdata:

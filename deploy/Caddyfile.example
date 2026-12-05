@@ -1,0 +1,21 @@
+# 前置反代示例。把占位符换成自己的值后并入你的 Caddyfile。
+# 占位符风格沿用 homelab/scripts/antibrute 的 __NAME__ 约定。
+#
+# 注意：Caddy 必须写入**真实客户端 IP**到 X-Forwarded-For，
+# 否则 api 侧的登录限流会按网关地址计数 → 所有人共用一个 IP、全员连坐。
+# 配套 api 侧设 TRUSTED_PROXY_HOPS=1。
+
+__DOMAIN__:__PUBLIC_PORT__ {
+	encode zstd gzip
+
+	reverse_proxy 127.0.0.1:__WEB_PORT__ {
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up Host {host}
+	}
+
+	log {
+		output file /var/log/caddy/__DOMAIN__.log
+		format json
+	}
+}

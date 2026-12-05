@@ -1,0 +1,9 @@
+.git
+web/node_modules
+web/dist
+*.log
+*.log.until-*
+*.sqlite3*
+config.local.json
+.env
+__pycache__
