@@ -23,8 +23,12 @@ def connect(path):
         CREATE TABLE IF NOT EXISTS outbox (
             id INTEGER PRIMARY KEY, scope TEXT NOT NULL, movie_id TEXT NOT NULL,
             detected_at TEXT NOT NULL, text TEXT NOT NULL, channel TEXT NOT NULL,
-            sent_at TEXT, attempts INTEGER NOT NULL DEFAULT 0);
+            sent_at TEXT, attempts INTEGER NOT NULL DEFAULT 0, payload TEXT);
     ''')
+    # 卡片化之前建的库没有 payload 列；补上后旧的待发行仍按纯文本发送。
+    if not any(row['name'] == 'payload' for row in db.execute('PRAGMA table_info(outbox)')):
+        with db:
+            db.execute('ALTER TABLE outbox ADD COLUMN payload TEXT')
     return db
 
 
