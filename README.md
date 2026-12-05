@@ -127,14 +127,23 @@ docker compose exec api python -m api.cli users
 uv venv --python 3.12 .venv
 uv pip install -r requirements-dev.txt --python .venv/bin/python
 
-# 起测试库（把 postgres / api 暴露到回环）
+# 把 postgres / api 暴露到回环
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres
 
-DATABASE_URL=postgresql://maoyan:<密码>@127.0.0.1:5434/maoyan \
+# 集成测试会 TRUNCATE 整库，所以必须用独立的测试库，建一次即可
+docker compose exec postgres psql -U maoyan -d postgres -c 'CREATE DATABASE maoyan_test'
+docker compose exec -T postgres psql -U maoyan -d maoyan_test -q < migrations/001_init.sql
+
+DATABASE_URL=postgresql://maoyan:<密码>@127.0.0.1:5434/maoyan_test \
   .venv/bin/python -m pytest tests/ -q
 ```
 
-集成测试需要 `DATABASE_URL`，没有就自动跳过。前端：`cd web && npm install && npm run dev`。
+集成测试需要 `DATABASE_URL`，没有就自动跳过。
+
+> ⚠️ 测试 fixture 会 `TRUNCATE` 全部业务表。`tests/conftest.py` 里有硬性护栏：
+> 库名不以 `_test` 结尾就直接拒绝运行 —— 曾经指错库把运行中的数据清空过一次。
+
+前端：`cd web && npm install && npm run dev`。
 
 ## 数据库
 

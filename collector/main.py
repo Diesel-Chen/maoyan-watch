@@ -47,7 +47,6 @@ def main(max_rounds=None, sleep=time.sleep):
         raise ValueError("配置钉钉 webhook 时必须同时提供 DINGTALK_SECRET")
 
     conn = store.connect()
-    store.sync_cinemas(conn, cinemas)
     log("启动：%d 家影院｜渠道 %s｜全局上限 %.2f req/s（burst %d）"
         % (len(cinemas), "+".join(channels), config.GLOBAL_MAX_RPS, config.GLOBAL_BURST))
     for c in cinemas:
@@ -62,6 +61,9 @@ def main(max_rounds=None, sleep=time.sleep):
 
     while not _stop and (max_rounds is None or rounds < max_rounds):
         rounds += 1
+        # 每轮重放一次影院清单：4 条幂等 upsert，开销可忽略，但能自愈
+        # 「cinemas 行丢失 → shows 查询 JOIN 不到 → 前端空白」这类状态漂移。
+        store.sync_cinemas(conn, cinemas)
         tier = current_tier(now_bj(), degraded_until)
         if tier[0] != last_tier:
             log("档位 %s（%d±%ds，按优先级倍率缩放）" % tier)

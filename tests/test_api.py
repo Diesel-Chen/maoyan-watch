@@ -9,12 +9,8 @@ pytestmark = pytest.mark.skipif(not os.environ.get("DATABASE_URL"),
                                 reason="需要 DATABASE_URL 指向测试库")
 
 GOOD_PW = "Abcdefghij1!"
-TABLES = ("outbox", "shows", "movies", "catalog_items", "fetch_log", "meta",
-          "login_attempts", "invites", "users", "cinemas")
-
-
 @pytest.fixture()
-def client(monkeypatch):
+def client(monkeypatch, reset_db):
     monkeypatch.setenv("TRUSTED_PROXY_HOPS", "1")
     monkeypatch.setenv("INVITE_REQUIRED", "true")
     import importlib
@@ -28,8 +24,7 @@ def client(monkeypatch):
 
     from core import store
     conn = store.connect(os.environ["DATABASE_URL"])
-    with conn.transaction():
-        conn.execute("TRUNCATE %s RESTART IDENTITY CASCADE" % ", ".join(TABLES))
+    reset_db(conn)                   # 内含「必须是 _test 库」的护栏
     conn.close()
 
     with TestClient(main_mod.app) as c:

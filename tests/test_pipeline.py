@@ -16,16 +16,10 @@ MAOYAN = {"provider": "maoyan", "id": "T1", "name": "测试影城",
 SSTM = {"provider": "sstm", "id": "T8", "name": "测试科技馆 巨幕",
         "hall_filter": "", "priority": 2, "url": None}
 
-TABLES = ("outbox", "shows", "movies", "catalog_items", "fetch_log", "meta",
-          "login_attempts", "invites", "users", "cinemas")
-
-
 @pytest.fixture()
-def conn():
+def conn(reset_db):
     c = store.connect(os.environ["DATABASE_URL"])
-    with c.transaction():
-        c.execute("TRUNCATE %s RESTART IDENTITY CASCADE"
-                  % ", ".join(TABLES))
+    reset_db(c)                      # 内含「必须是 _test 库」的护栏
     store.sync_cinemas(c, [MAOYAN, SSTM])
     yield c
     c.close()
