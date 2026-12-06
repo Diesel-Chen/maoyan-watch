@@ -112,9 +112,33 @@ docker compose exec api python -m api.cli users
 
 ## 通知
 
+### 渠道在网页上管理
+
+渠道存在 `notify_channels` 表里，在「通知渠道」页增删改、启停、发测试消息，
+采集器**每轮重新读库**，改完即时生效，不用重启。首次启动会把环境变量里的
+`FEISHU_WEBHOOK` / `DINGTALK_WEBHOOK` 播种进库，之后一律以库为准。
+
+| 类型 | 必填 |
+|---|---|
+| `feishu` | `webhook` |
+| `dingtalk` | `webhook`、`secret`（安全设置必须选「加签」） |
+| `email` | `smtp_host`、`username`、`password`、`from_addr`、`to_addrs` |
+
+字段形状、必填项、哪些算敏感，统一声明在 `core/notify.py` 的 `SPECS`，
+加新渠道只改这一处。
+
+> **密钥不会返回给浏览器**，列表里是脱敏值（`SEC70500····d48d`）。
+> 因此前端编辑的是掩码 —— 保存时若某个敏感字段是掩码或留空，后端沿用旧值，
+> 不会把真密钥覆盖成掩码。
+
+停用渠道时它的待发队列原样留着，重新启用后补发；删除渠道则那些待发消息
+投不出去，会在统计里计为「无渠道」。
+
+### 消息形态
+
 飞书发 `interactive` 卡片（标题栏按紧急度着色），钉钉发 `actionCard`
-（markdown 正文 + 购票按钮）。两者由同一份结构化内容渲染，
-`outbox` 同时存纯文本与结构化 payload，无 payload 的旧行自动回退纯文本。
+（markdown 正文 + 购票按钮），邮件发主题 + 纯文本。三者由同一份结构化内容渲染，
+`outbox` 同时存纯文本与结构化 payload。
 
 每个渠道一行、分别确认送达；失败只影响那一条，下个周期重试，已成功的不重发。
 同一影片同批新增场次合并，最多每 10 场一条。
@@ -148,8 +172,12 @@ DATABASE_URL=postgresql://maoyan:<密码>@127.0.0.1:5434/maoyan_test \
 ## 数据库
 
 `cinemas` / `movies` / `shows`（历史场次）/ `catalog_items`（科技馆片单，独立语义）/
-`outbox`（通知文本、卡片结构与送达时间）/ `fetch_log`（采集留痕）/ `meta`（基线标记）/
-`users` / `invites` / `login_attempts`。
+`notify_channels`（通知渠道配置）/ `outbox`（通知文本、卡片结构、所属渠道与送达时间）/
+`fetch_log`（采集留痕）/ `meta`（基线标记）/ `users` / `invites` / `login_attempts`。
 
-建表脚本 `migrations/001_init.sql` 由 Postgres 容器在**数据目录为空时**自动执行，
-已有库不会被重复初始化。
+`migrations/` 下的脚本由 Postgres 容器在**数据目录为空时**自动执行，已有库不会被重复初始化 ——
+所以给**已存在**的库加表要手动跑：
+
+```sh
+docker compose exec -T postgres psql -U maoyan -d maoyan -q < migrations/002_notify_channels.sql
+```
