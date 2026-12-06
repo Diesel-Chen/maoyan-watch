@@ -26,7 +26,9 @@ TRUSTED_PROXY_HOPS = int(os.environ.get("TRUSTED_PROXY_HOPS", "0"))
 
 INVITE_REQUIRED = os.environ.get("INVITE_REQUIRED", "true").lower() != "false"
 
-# 防爆破阈值：同一 IP 15 分钟 10 次失败、同一邮箱 15 分钟 5 次失败即锁定
+# 防爆破阈值：同一 IP 15 分钟 10 次失败、同一邮箱 15 分钟 5 次失败即锁定。
+# LOGIN_IP_MAX_FAILS=0 关闭 IP 维度 —— 当反代拿不到真实客户端 IP 时必须这么设，
+# 否则所有人被算成同一个来源，一人触发封禁全员连坐。此时仅剩账号维度生效。
 IP_WINDOW_MIN = int(os.environ.get("LOGIN_IP_WINDOW_MIN", "15"))
 IP_MAX_FAILS = int(os.environ.get("LOGIN_IP_MAX_FAILS", "10"))
 EMAIL_WINDOW_MIN = int(os.environ.get("LOGIN_EMAIL_WINDOW_MIN", "15"))
@@ -127,7 +129,7 @@ def lockout_remaining(conn, ip, email):
                WHERE lower(email) = lower(%s) AND NOT ok
                  AND at > now() - make_interval(mins => %s)) AS email_fails""",
         (ip, IP_WINDOW_MIN, email or "", EMAIL_WINDOW_MIN)).fetchone()
-    if row["ip_fails"] >= IP_MAX_FAILS:
+    if IP_MAX_FAILS > 0 and row["ip_fails"] >= IP_MAX_FAILS:
         return True, "该来源失败次数过多，请 %d 分钟后再试" % IP_WINDOW_MIN
     if row["email_fails"] >= EMAIL_MAX_FAILS:
         return True, "该账号失败次数过多，请 %d 分钟后再试" % EMAIL_WINDOW_MIN

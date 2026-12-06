@@ -30,6 +30,8 @@ services:
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
       INVITE_REQUIRED: ${INVITE_REQUIRED:-true}
       TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
+      LOGIN_IP_MAX_FAILS: ${LOGIN_IP_MAX_FAILS:-10}
+      LOGIN_EMAIL_MAX_FAILS: ${LOGIN_EMAIL_MAX_FAILS:-5}
       TZ: Asia/Shanghai
     depends_on:
       postgres:

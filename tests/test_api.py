@@ -132,3 +132,45 @@ def test_login_does_not_reveal_whether_email_exists(client):
     wrong = login(client, email="a@b.co", pw="WrongPass1!")
     assert missing.status_code == wrong.status_code == 401
     assert missing.json()["error"] == wrong.json()["error"]
+
+
+def test_ip_throttle_can_be_disabled_when_real_ip_is_unavailable(monkeypatch, reset_db):
+    """反代拿不到真实客户端 IP 时（OrbStack NAT），IP 维度必须可关，
+    否则所有人共用一个来源地址，一人触发封禁全员连坐。账号维度仍须生效。"""
+    import importlib
+
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("LOGIN_IP_MAX_FAILS", "0")
+    monkeypatch.setenv("LOGIN_EMAIL_MAX_FAILS", "5")
+    monkeypatch.setenv("TRUSTED_PROXY_HOPS", "0")
+    from api import auth as auth_mod
+    importlib.reload(auth_mod)
+    from api import main as main_mod
+    importlib.reload(main_mod)
+
+    from core import store
+    conn = store.connect(os.environ["DATABASE_URL"])
+    reset_db(conn)
+
+    with TestClient(main_mod.app) as c:
+        code = auth_mod.new_invite_code()
+        with conn.transaction():
+            conn.execute("INSERT INTO invites (code) VALUES (%s)", (code,))
+        c.post("/api/auth/register", json={"email": "a@b.co", "display_name": "甲",
+                                           "password": GOOD_PW, "invite_code": code})
+        c.post("/api/auth/logout")
+
+        # 同一个（伪造的）来源地址上，20 次失败也不该锁住 IP 维度
+        for _ in range(20):
+            c.post("/api/auth/login", json={"email": "spray-%d@b.co" % _,
+                                            "password": "WrongPass1!"})
+        assert c.post("/api/auth/login",
+                      json={"email": "a@b.co", "password": GOOD_PW}).status_code == 200
+
+        # 账号维度仍然生效
+        for _ in range(5):
+            c.post("/api/auth/login", json={"email": "a@b.co", "password": "WrongPass1!"})
+        assert c.post("/api/auth/login",
+                      json={"email": "a@b.co", "password": GOOD_PW}).status_code == 429
+    conn.close()
