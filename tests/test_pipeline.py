@@ -10,7 +10,11 @@ from core import store
 pytestmark = pytest.mark.skipif(not os.environ.get("DATABASE_URL"),
                                 reason="需要 DATABASE_URL 指向测试库")
 
-CHANNELS = ("feishu", "dingtalk")
+# 渠道现在是 notify_channels 的行，不再是名字元组
+FEISHU = {"id": 1, "kind": "feishu", "name": "测试飞书", "config": {"webhook": "https://x"}}
+DINGTALK = {"id": 2, "kind": "dingtalk", "name": "测试钉钉",
+            "config": {"webhook": "https://y", "secret": "s"}}
+CHANNELS = (FEISHU, DINGTALK)
 MAOYAN = {"provider": "maoyan", "id": "T1", "name": "测试影城",
           "hall_filter": "IMAX", "priority": 0, "url": "https://example.invalid/c"}
 SSTM = {"provider": "sstm", "id": "T8", "name": "测试科技馆 巨幕",
@@ -21,6 +25,8 @@ def conn(reset_db):
     c = store.connect(os.environ["DATABASE_URL"])
     reset_db(c)                      # 内含「必须是 _test 库」的护栏
     store.sync_cinemas(c, [MAOYAN, SSTM])
+    for ch in CHANNELS:
+        store.create_channel(c, ch["kind"], ch["name"], ch["config"])
     yield c
     c.close()
 
@@ -59,7 +65,8 @@ def test_new_show_after_baseline_queues_one_row_per_channel(conn):
     run_maoyan(conn, movie())
     assert run_maoyan(conn, movie(), movie("2", "新片")) == len(CHANNELS)
     rows = store.pending(conn)
-    assert {r["channel"] for r in rows} == set(CHANNELS)
+    assert {r["channel"] for r in rows} == {"feishu", "dingtalk"}
+    assert {r["channel_id"] for r in rows} == {1, 2}
     # 同一份结构化内容渲染两个渠道
     assert len({r["text"] for r in rows}) == 1
     assert all(r["payload"] and r["payload"]["kind"] == "showtime" for r in rows)
@@ -86,10 +93,10 @@ def test_failed_channel_retries_and_succeeded_one_does_not_resend(conn):
     run_maoyan(conn, movie(days=("2099-01-06",)))
     sent = []
 
-    def flaky(channel, text, card):
-        if channel == "dingtalk":
+    def flaky(channel, text, payload):
+        if channel["kind"] == "dingtalk":
             raise OSError("offline")
-        sent.append(channel)
+        sent.append(channel["kind"])
 
     with pytest.raises(OSError):
         pipeline.flush(conn, CHANNELS, flaky, sink=lambda *a: None)
@@ -97,7 +104,7 @@ def test_failed_channel_retries_and_succeeded_one_does_not_resend(conn):
     assert pending_count(conn) == 1                     # 只剩失败那条
 
     ok = []
-    pipeline.flush(conn, CHANNELS, lambda c, t, k: ok.append(c), sink=lambda *a: None)
+    pipeline.flush(conn, CHANNELS, lambda c, t, p: ok.append(c["kind"]), sink=lambda *a: None)
     assert ok == ["dingtalk"]                           # 已成功的不重发
     assert pending_count(conn) == 0
 
@@ -105,11 +112,18 @@ def test_failed_channel_retries_and_succeeded_one_does_not_resend(conn):
 def test_flush_renders_the_right_card_per_channel(conn):
     run_maoyan(conn, movie())
     run_maoyan(conn, movie(days=("2099-01-07",)))
+    from core import render as R
     seen = {}
-    pipeline.flush(conn, CHANNELS, lambda c, t, card: seen.__setitem__(c, card),
+    pipeline.flush(conn, CHANNELS, lambda c, t, p: seen.__setitem__(c["kind"], p),
                    sink=lambda *a: None)
-    assert seen["feishu"]["msg_type"] == "interactive"
-    assert seen["dingtalk"]["msgtype"] == "actionCard"
+    # 渲染已下沉到 notify.send；这里确认每个渠道都拿到了同一份结构化 payload
+    assert seen["feishu"]["kind"] == "showtime"
+    assert R.render_feishu_card(seen["feishu"])["msg_type"] == "interactive"
+    assert R.render_dingtalk_card(seen["dingtalk"])["msgtype"] == "actionCard"
+    subject, body = R.render_email(seen["feishu"])
+    assert "《测试电影》" in subject and "测试影城" in subject
+    assert not subject[0].isspace() and "｜" in subject   # 主题去掉了 emoji 前缀
+    assert "新增 1 场" in body
 
 
 def test_metadata_is_cached_for_a_day(conn):

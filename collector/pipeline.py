@@ -109,24 +109,28 @@ def process_sstm(conn, cinema, items, channels, sink=print):
 
 # ---------------- 投递 ----------------
 def flush(conn, channels, send, sink=print):
-    """逐条投递。某渠道失败只影响那一条，保留重试；已成功的不重发。"""
+    """逐条投递。某渠道失败只影响那一条，保留重试；已成功的不重发。
+
+    渠道被停用时，属于它的队列原样留着 —— 重新启用后会补发，而不是丢掉。
+    渠道被删除时 channel_id 变成 NULL，这些行投不出去，计入 orphan 统计供前端提示。
+    """
+    by_id = {c["id"]: c for c in channels}
     errors = set()
     for row in store.pending(conn):
-        if row["channel"] not in channels:
-            continue
+        channel = by_id.get(row["channel_id"])
+        if channel is None:
+            continue                       # 渠道已停用或删除，不占用重试也不报错
         store.bump_attempt(conn, row["id"])
-        payload = row["payload"]
-        card = None
-        if payload:
-            card = (render.render_feishu_card(payload) if row["channel"] == "feishu"
-                    else render.render_dingtalk_card(payload))
         try:
-            send(row["channel"], row["text"], card)
+            send(channel, row["text"], row["payload"])
         except Exception as exc:                                    # noqa: BLE001
-            errors.add(row["channel"])
-            log("%s 投递失败：%s，保留队列待重试" % (row["channel"], type(exc).__name__), sink)
+            errors.add(channel["name"])
+            store.mark_channel_result(conn, channel["id"], False,
+                                      "%s: %s" % (type(exc).__name__, exc))
+            log("%s 投递失败：%s，保留队列待重试" % (channel["name"], type(exc).__name__), sink)
             continue
         store.mark_sent(conn, row["id"], now_bj())
-        log("%s 投递送达：批次 %s" % (row["channel"], row["id"]), sink)
+        store.mark_channel_result(conn, channel["id"], True)
+        log("%s 投递送达：批次 %s" % (channel["name"], row["id"]), sink)
     if errors:
         raise OSError("通知渠道未全部送达：" + ", ".join(sorted(errors)))

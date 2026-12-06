@@ -9,7 +9,7 @@ os.environ.setdefault("TRUSTED_PROXY_HOPS", "0")
 # 集成测试会 TRUNCATE 整库。指错库就会清空正在运行的生产数据 —— 这事已经发生过一次。
 # 所以这里设硬性护栏：库名必须以 _test 结尾，否则直接拒绝运行。
 TABLES = ("outbox", "shows", "movies", "catalog_items", "fetch_log", "meta",
-          "login_attempts", "invites", "users", "cinemas")
+          "login_attempts", "invites", "users", "cinemas", "notify_channels")
 
 
 def require_test_database(conn):

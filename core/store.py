@@ -129,13 +129,15 @@ def catalog_mark_removed(conn, provider, cinema_id, item_ids, stamp):
 
 # ---------------- 通知队列 ----------------
 def queue(conn, provider, cinema_id, subject_id, kind, stamp, text, payload, channels):
+    """channels 是 notify_channels 的行。每个渠道一行，分别确认送达。"""
+    blob = json.dumps(payload, ensure_ascii=False)
     for channel in channels:
         conn.execute(
             """INSERT INTO outbox (provider, cinema_id, subject_id, kind,
-                                   detected_at, text, payload, channel)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
-            (provider, cinema_id, subject_id, kind, stamp, text,
-             json.dumps(payload, ensure_ascii=False), channel))
+                                   detected_at, text, payload, channel, channel_id)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            (provider, cinema_id, subject_id, kind, stamp, text, blob,
+             channel["kind"], channel["id"]))
 
 
 def pending(conn):
@@ -160,3 +162,68 @@ def log_fetch(conn, provider, cinema_id, ok, tier=None, detail=None, duration_ms
             """INSERT INTO fetch_log (provider, cinema_id, ok, tier, detail, duration_ms)
                VALUES (%s, %s, %s, %s, %s, %s)""",
             (provider, cinema_id, ok, tier, detail, duration_ms))
+
+
+# ---------------- 通知渠道 ----------------
+def active_channels(conn):
+    return conn.execute(
+        "SELECT * FROM notify_channels WHERE enabled ORDER BY id").fetchall()
+
+
+def all_channels(conn):
+    return conn.execute(
+        """SELECT c.*,
+                  (SELECT count(*) FROM outbox o
+                    WHERE o.channel_id = c.id AND o.sent_at IS NOT NULL) AS sent_count,
+                  (SELECT count(*) FROM outbox o
+                    WHERE o.channel_id = c.id AND o.sent_at IS NULL) AS queued_count,
+                  (SELECT max(o.sent_at) FROM outbox o
+                    WHERE o.channel_id = c.id) AS last_sent_at
+           FROM notify_channels c ORDER BY c.id""").fetchall()
+
+
+def get_channel(conn, channel_id):
+    return conn.execute("SELECT * FROM notify_channels WHERE id = %s",
+                        (channel_id,)).fetchone()
+
+
+def create_channel(conn, kind, name, config, enabled=True):
+    with conn.transaction():
+        return conn.execute(
+            """INSERT INTO notify_channels (kind, name, enabled, config)
+               VALUES (%s, %s, %s, %s) RETURNING *""",
+            (kind, name, enabled, json.dumps(config, ensure_ascii=False))).fetchone()
+
+
+def update_channel(conn, channel_id, name=None, enabled=None, config=None):
+    sets, args = ["updated_at = now()"], []
+    if name is not None:
+        sets.append("name = %s")
+        args.append(name)
+    if enabled is not None:
+        sets.append("enabled = %s")
+        args.append(enabled)
+    if config is not None:
+        sets.append("config = %s")
+        args.append(json.dumps(config, ensure_ascii=False))
+    args.append(channel_id)
+    with conn.transaction():
+        return conn.execute(
+            "UPDATE notify_channels SET %s WHERE id = %%s RETURNING *" % ", ".join(sets),
+            args).fetchone()
+
+
+def delete_channel(conn, channel_id):
+    with conn.transaction():
+        return conn.execute("DELETE FROM notify_channels WHERE id = %s",
+                            (channel_id,)).rowcount
+
+
+def mark_channel_result(conn, channel_id, ok, error=None):
+    with conn.transaction():
+        if ok:
+            conn.execute("UPDATE notify_channels SET last_ok_at = now(), last_error = NULL "
+                         "WHERE id = %s", (channel_id,))
+        else:
+            conn.execute("UPDATE notify_channels SET last_error = %s WHERE id = %s",
+                         (error, channel_id))

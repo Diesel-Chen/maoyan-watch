@@ -26,6 +26,26 @@ def log(msg):
     print("[%s] %s" % (now_bj().strftime("%m-%d %H:%M:%S CST"), msg), flush=True)
 
 
+def seed_channels_from_env(conn):
+    """首次启动时把环境变量里的渠道写进库，之后一律以库为准。
+
+    这样从「环境变量配置」迁到「网页配置」不会丢掉已有的飞书/钉钉配置，
+    也不会在每次重启时覆盖用户在网页上做的修改。
+    """
+    if store.active_channels(conn) or conn.execute(
+            "SELECT 1 FROM notify_channels LIMIT 1").fetchone():
+        return 0
+    seeds = []
+    if config.FEISHU_WEBHOOK:
+        seeds.append(("feishu", "飞书机器人", {"webhook": config.FEISHU_WEBHOOK}))
+    if config.DINGTALK_WEBHOOK and config.DINGTALK_SECRET:
+        seeds.append(("dingtalk", "钉钉机器人",
+                      {"webhook": config.DINGTALK_WEBHOOK, "secret": config.DINGTALK_SECRET}))
+    for kind, name, cfg in seeds:
+        store.create_channel(conn, kind, name, cfg)
+    return len(seeds)
+
+
 def fetch_one(cinema):
     """按 provider 取数据。返回 (原始数据, 处理函数)。"""
     if cinema["provider"] == maoyan.NAME:
@@ -40,15 +60,12 @@ def main(max_rounds=None, sleep=time.sleep):
     signal.signal(signal.SIGINT, _handle_stop)
 
     cinemas = config.load_cinemas()
-    channels = config.channels()
-    if not channels:
-        raise ValueError("未配置任何通知渠道：需要 FEISHU_WEBHOOK 或 DINGTALK_WEBHOOK+SECRET")
-    if config.DINGTALK_WEBHOOK and not config.DINGTALK_SECRET:
-        raise ValueError("配置钉钉 webhook 时必须同时提供 DINGTALK_SECRET")
-
     conn = store.connect()
-    log("启动：%d 家影院｜渠道 %s｜全局上限 %.2f req/s（burst %d）"
-        % (len(cinemas), "+".join(channels), config.GLOBAL_MAX_RPS, config.GLOBAL_BURST))
+    seeded = seed_channels_from_env(conn)
+    if seeded:
+        log("已从环境变量播种 %d 个通知渠道（之后在网页上管理）" % seeded)
+    log("启动：%d 家影院｜全局上限 %.2f req/s（burst %d）"
+        % (len(cinemas), config.GLOBAL_MAX_RPS, config.GLOBAL_BURST))
     for c in cinemas:
         log("  P%d %-7s %-7s %s" % (c.get("priority", 1), c["provider"], c["id"], c["name"]))
 
@@ -69,6 +86,7 @@ def main(max_rounds=None, sleep=time.sleep):
             log("档位 %s（%d±%ds，按优先级倍率缩放）" % tier)
             last_tier = tier[0]
 
+        channels = store.active_channels(conn)   # 网页上改完即时生效，无需重启
         for cinema in sched.due(tier):
             if _stop:
                 break

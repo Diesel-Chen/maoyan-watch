@@ -174,3 +174,73 @@ def test_ip_throttle_can_be_disabled_when_real_ip_is_unavailable(monkeypatch, re
         assert c.post("/api/auth/login",
                       json={"email": "a@b.co", "password": GOOD_PW}).status_code == 429
     conn.close()
+
+
+# ---------------- 通知渠道 ----------------
+def _login(client):
+    from api import auth as auth_mod
+    code = auth_mod.new_invite_code()
+    with client.db.transaction():
+        client.db.execute("INSERT INTO invites (code) VALUES (%s)", (code,))
+    client.post("/api/auth/register", json={"email": "ch@b.co", "display_name": "甲",
+                                            "password": GOOD_PW, "invite_code": code})
+
+
+def test_channel_crud_and_secret_masking(client):
+    _login(client)
+    secret = "SEC70500445d1f5ae07f6a67d65da59b3b7a0c9c206336bd24cb892a6d774ddd48d"
+    r = client.post("/api/channels", json={
+        "kind": "dingtalk", "name": "钉钉群",
+        "config": {"webhook": "https://oapi.dingtalk.com/robot/send?access_token=abc",
+                   "secret": secret}})
+    assert r.status_code == 200, r.text
+    ch = r.json()["channel"]
+
+    # 明文绝不回传
+    assert secret not in r.text
+    assert "····" in ch["config"]["secret"]
+
+    listing = client.get("/api/channels").json()
+    assert [c["name"] for c in listing["channels"]] == ["钉钉群"]
+    assert set(listing["kinds"]) == {"feishu", "dingtalk", "email"}
+
+    # 改名时回传的是掩码，不能把真密钥覆盖掉
+    r = client.patch("/api/channels/%d" % ch["id"],
+                     json={"name": "钉钉群2", "config": ch["config"]})
+    assert r.status_code == 200
+    stored = client.db.execute("SELECT config FROM notify_channels WHERE id = %s",
+                               (ch["id"],)).fetchone()["config"]
+    assert stored["secret"] == secret, "掩码回写把密钥覆盖了"
+
+    assert client.patch("/api/channels/%d" % ch["id"],
+                        json={"enabled": False}).json()["channel"]["enabled"] is False
+    assert client.delete("/api/channels/%d" % ch["id"]).status_code == 200
+    assert client.get("/api/channels").json()["channels"] == []
+
+
+def test_channel_validation_rejects_bad_config(client):
+    _login(client)
+    bad = [
+        ({"kind": "dingtalk", "name": "a", "config": {"webhook": "https://x"}}, "secret"),
+        ({"kind": "feishu", "name": "b", "config": {"webhook": "http://x"}}, "https"),
+        ({"kind": "email", "name": "c", "config": {"smtp_host": "s", "username": "u",
+                                                   "password": "p", "from_addr": "a@b.co"}}, "to_addrs"),
+        ({"kind": "sms", "name": "d", "config": {}}, "不支持"),
+    ]
+    for payload, hint in bad:
+        r = client.post("/api/channels", json=payload)
+        assert r.status_code == 400, payload
+        assert hint in r.json()["error"], (hint, r.text)
+
+
+def test_duplicate_channel_name_rejected(client):
+    _login(client)
+    cfg = {"kind": "feishu", "name": "重名", "config": {"webhook": "https://x"}}
+    assert client.post("/api/channels", json=cfg).status_code == 200
+    assert client.post("/api/channels", json=cfg).status_code == 409
+
+
+def test_channels_require_login(client):
+    assert client.get("/api/channels").status_code == 401
+    assert client.post("/api/channels", json={"kind": "feishu", "name": "x",
+                                              "config": {}}).status_code == 401

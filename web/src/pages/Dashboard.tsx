@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useState } from 'react'
+import { Channels } from './Channels'
 import {
   api, type CatalogItem, type Cinema, type FetchEntry, type Movie,
   type Notification, type Show, type Stats,
 } from '../lib/api'
 
-type Tab = 'shows' | 'movies' | 'catalog' | 'notifications' | 'fetchlog' | 'cinemas'
+type Tab = 'shows' | 'movies' | 'catalog' | 'notifications' | 'channels' | 'fetchlog' | 'cinemas'
 
 const TABS: { key: Tab; label: string }[] = [
   { key: 'shows', label: '场次记录' },
   { key: 'movies', label: '影片' },
   { key: 'catalog', label: '科技馆片单' },
   { key: 'notifications', label: '通知' },
+  { key: 'channels', label: '通知渠道' },
   { key: 'fetchlog', label: '采集日志' },
   { key: 'cinemas', label: '影院' },
 ]
@@ -57,8 +59,9 @@ function Tiles() {
     ['场次总数', s?.shows ?? '—'],
     ['其中新增', s?.new_shows ?? '—', '非基线'],
     ['科技馆在映', s?.catalog_items ?? '—', '片单'],
+    ['通知渠道', s?.channels ?? '—', '启用中'],
     ['已送达通知', s?.sent ?? '—'],
-    ['待发队列', s?.queued ?? '—'],
+    ['待发队列', s?.queued ?? '—', s?.orphaned ? `${s.orphaned} 条无渠道` : undefined],
     ['可售到', s?.last_sellable_day ?? '—'],
   ]
   return (
@@ -239,7 +242,8 @@ function NotificationsView() {
             <tbody>{rows.map((n) => (
               <tr key={n.id}>
                 <td className="num">{n.id}</td>
-                <td>{n.channel === 'feishu' ? '飞书' : '钉钉'}</td>
+                <td>{n.channel_name ?? (n.channel === 'feishu' ? '飞书'
+                      : n.channel === 'email' ? '邮件' : '钉钉')}</td>
                 <td>{n.kind === 'catalog' ? '片单变更' : '放票'}</td>
                 <td>{n.cinema_name ?? n.cinema_id}</td>
                 <td><span className={n.sent_at ? 'badge ok' : 'badge warn'}>
@@ -339,6 +343,7 @@ export function Dashboard() {
       {tab === 'movies' && <MoviesView />}
       {tab === 'catalog' && <CatalogView />}
       {tab === 'notifications' && <NotificationsView />}
+      {tab === 'channels' && <Channels />}
       {tab === 'fetchlog' && <FetchLogView />}
       {tab === 'cinemas' && <CinemasView />}
     </>

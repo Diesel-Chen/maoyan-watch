@@ -25,11 +25,24 @@ export const api = {
   get: <T,>(path: string) => call<T>(path),
   post: <T,>(path: string, data?: unknown) =>
     call<T>(path, { method: 'POST', body: JSON.stringify(data ?? {}) }),
+  patch: <T,>(path: string, data?: unknown) =>
+    call<T>(path, { method: 'PATCH', body: JSON.stringify(data ?? {}) }),
+  del: <T,>(path: string) => call<T>(path, { method: 'DELETE' }),
+}
+
+export type ChannelKind = 'feishu' | 'dingtalk' | 'email'
+export type Channel = {
+  id: number; kind: ChannelKind; name: string; enabled: boolean
+  config: Record<string, unknown>
+  created_at: string; updated_at: string
+  last_ok_at: string | null; last_error: string | null
+  sent_count: number; queued_count: number; last_sent_at: string | null
 }
 
 export type Stats = {
   cinemas: number; movies: number; shows: number; new_shows: number
-  catalog_items: number; sent: number; queued: number; last_sellable_day: string | null
+  catalog_items: number; sent: number; queued: number; orphaned: number
+  channels: number; last_sellable_day: string | null
 }
 export type Cinema = {
   provider: string; id: string; name: string; hall_filter: string
@@ -54,8 +67,8 @@ export type CatalogItem = {
 }
 export type Notification = {
   id: number; provider: string; cinema_id: string; cinema_name: string | null
-  kind: string; channel: string; detected_at: string; sent_at: string | null
-  attempts: number; text: string
+  kind: string; channel: string; channel_id: number | null; channel_name: string | null
+  detected_at: string; sent_at: string | null; attempts: number; text: string
 }
 export type FetchEntry = {
   id: number; provider: string; cinema_id: string; cinema_name: string | null

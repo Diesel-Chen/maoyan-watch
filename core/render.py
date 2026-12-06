@@ -196,3 +196,13 @@ def render_dingtalk_card(hit):
         card["singleTitle"] = _BUTTON
         card["singleURL"] = hit["url"]
     return {"msgtype": "actionCard", "actionCard": card}
+
+
+def render_email(hit):
+    """邮件：返回 (主题, 纯文本正文)。主题要能在收件箱列表里一眼看懂。"""
+    if hit["kind"] == "catalog":
+        subject = "【%s】%s" % (hit["cinema"], hit["title"].split(" ", 1)[-1])
+    else:
+        subject = "%s｜《%s》@%s" % (hit["title"].split(" ", 1)[-1],
+                                    hit["movie"], hit["cinema"])
+    return subject, render_text(hit)

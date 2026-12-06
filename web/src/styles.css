@@ -263,3 +263,14 @@ code, .mono { font-family: var(--mono); font-size: 12px; }
   .main { padding: 14px; }
   .auth-card { padding: 24px; }
 }
+
+/* ---------------- 通知渠道 ---------------- */
+.chan-form-wrap { padding: 16px; border-bottom: 1px solid var(--border); background: var(--bg-sunken); }
+.chan-form { max-width: 520px; }
+.chan-form h3 { margin: 0 0 14px; font-size: 14px; font-weight: 650; }
+.chan-form .field input, .chan-form .field select { width: 100%; }
+.chan-actions { display: flex; gap: 8px; margin-top: 16px; }
+.chan-actions .btn { width: auto; padding: 8px 18px; }
+.chan-row-actions { display: flex; gap: 6px; }
+.chan-row-actions .btn { padding: 4px 10px; font-size: 12px; }
+.btn.ghost.danger { color: var(--danger); border-color: var(--danger); }

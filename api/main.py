@@ -15,6 +15,8 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
+from core import notify, store
+
 from . import auth
 
 # autocommit=True：见 core/store.connect 的说明 —— 否则登录失败审计会被
@@ -264,14 +266,108 @@ def catalog(conn=Depends(db), user=Depends(current_user)):
     return {"items": _jsonable(rows)}
 
 
+# ---------------- 通知渠道 ----------------
+class ChannelIn(BaseModel):
+    kind: str = Field(max_length=16)
+    name: str = Field(min_length=1, max_length=40)
+    enabled: bool = True
+    config: dict = Field(default_factory=dict)
+
+
+class ChannelPatch(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=40)
+    enabled: bool | None = None
+    config: dict | None = None
+
+
+def _channel_out(row):
+    item = _jsonable([row])[0]
+    item["config"] = notify.public_config(row["kind"], row["config"])
+    return item
+
+
+@app.get("/api/channels")
+def list_channels(conn=Depends(db), user=Depends(current_user)):
+    """配置里的敏感字段一律脱敏返回，前端永远拿不到明文。"""
+    return {"channels": [_channel_out(r) for r in store.all_channels(conn)],
+            "kinds": sorted(notify.SPECS)}
+
+
+@app.post("/api/channels")
+def create_channel(body: ChannelIn, conn=Depends(db), user=Depends(current_user)):
+    problem = notify.validate(body.kind, body.config)
+    if problem:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, problem)
+    exists = conn.execute("SELECT 1 FROM notify_channels WHERE lower(name) = lower(%s)",
+                          (body.name,)).fetchone()
+    if exists:
+        raise HTTPException(status.HTTP_409_CONFLICT, "渠道名已存在")
+    row = store.create_channel(conn, body.kind, body.name.strip(), body.config, body.enabled)
+    return {"channel": _channel_out(row)}
+
+
+@app.patch("/api/channels/{channel_id}")
+def patch_channel(channel_id: int, body: ChannelPatch,
+                  conn=Depends(db), user=Depends(current_user)):
+    row = store.get_channel(conn, channel_id)
+    if not row:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "渠道不存在")
+    config = None
+    if body.config is not None:
+        # 前端拿到的是脱敏值，留空或带掩码就沿用旧值，避免把密钥覆盖成掩码
+        config = notify.merge_secrets(row["kind"], row["config"], body.config)
+        problem = notify.validate(row["kind"], config)
+        if problem:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, problem)
+    if body.name:
+        dup = conn.execute(
+            "SELECT 1 FROM notify_channels WHERE lower(name) = lower(%s) AND id <> %s",
+            (body.name, channel_id)).fetchone()
+        if dup:
+            raise HTTPException(status.HTTP_409_CONFLICT, "渠道名已存在")
+    updated = store.update_channel(conn, channel_id,
+                                   name=body.name.strip() if body.name else None,
+                                   enabled=body.enabled, config=config)
+    return {"channel": _channel_out(updated)}
+
+
+@app.delete("/api/channels/{channel_id}")
+def remove_channel(channel_id: int, conn=Depends(db), user=Depends(current_user)):
+    if not store.delete_channel(conn, channel_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "渠道不存在")
+    return {"ok": True}
+
+
+@app.post("/api/channels/{channel_id}/test")
+def test_channel(channel_id: int, conn=Depends(db), user=Depends(current_user)):
+    """发一条真实的测试消息 —— 配置对不对只有发出去才算数。"""
+    row = store.get_channel(conn, channel_id)
+    if not row:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "渠道不存在")
+    text = ("【IMAX 排片监控】渠道连通性测试\n\n"
+            "渠道：%s（%s）\n由 %s 手动触发，收到即说明配置可用。"
+            % (row["name"], row["kind"], user["display_name"]))
+    try:
+        notify.send(row, text, None)
+    except Exception as exc:                                    # noqa: BLE001
+        store.mark_channel_result(conn, channel_id, False,
+                                  "%s: %s" % (type(exc).__name__, exc))
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY,
+                            "发送失败：%s" % exc) from exc
+    store.mark_channel_result(conn, channel_id, True)
+    return {"ok": True}
+
+
 @app.get("/api/notifications")
 def notifications(conn=Depends(db), user=Depends(current_user), limit: int = 100):
     limit = max(1, min(limit, 500))
     rows = conn.execute(
         """SELECT o.id, o.provider, o.cinema_id, c.name AS cinema_name, o.kind,
-                  o.channel, o.detected_at, o.sent_at, o.attempts, o.text
-           FROM outbox o LEFT JOIN cinemas c
-                ON c.provider = o.provider AND c.id = o.cinema_id
+                  o.channel, o.channel_id, ch.name AS channel_name,
+                  o.detected_at, o.sent_at, o.attempts, o.text
+           FROM outbox o
+           LEFT JOIN cinemas c ON c.provider = o.provider AND c.id = o.cinema_id
+           LEFT JOIN notify_channels ch ON ch.id = o.channel_id
            ORDER BY o.id DESC LIMIT %s""", (limit,)).fetchall()
     return {"notifications": _jsonable(rows)}
 
@@ -296,6 +392,9 @@ def stats(conn=Depends(db), user=Depends(current_user)):
                   (SELECT count(*) FROM catalog_items WHERE removed_at IS NULL) AS catalog_items,
                   (SELECT count(*) FROM outbox WHERE sent_at IS NOT NULL) AS sent,
                   (SELECT count(*) FROM outbox WHERE sent_at IS NULL) AS queued,
+                  (SELECT count(*) FROM outbox WHERE sent_at IS NULL
+                     AND channel_id IS NULL) AS orphaned,
+                  (SELECT count(*) FROM notify_channels WHERE enabled) AS channels,
                   (SELECT max(day) FROM shows) AS last_sellable_day""").fetchone()
     return {"stats": _jsonable([row])[0]}
 
